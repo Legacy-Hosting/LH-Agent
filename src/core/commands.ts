@@ -480,7 +480,23 @@ async function configureProxy(
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
     throw new Error("Invalid ACME account email");
 
-  let output = await withCloudflareCredentials(
+  const logFields = {
+    commandId: command.id,
+    commandType: command.type,
+    domainId: command.payload.domainId ?? null,
+    hostname: host,
+  };
+  certificateLog("certificate.issuance_started", logFields);
+  // certbot's dns-cloudflare plugin creates the _acme-challenge TXT record,
+  // waits for propagation, lets the ACME server validate and removes it.
+  certificateLog("certificate.dns_challenge_requested", {
+    ...logFields,
+    challenge: "dns-01",
+    provider: "cloudflare",
+  });
+  let output: string;
+  try {
+    output = await withCloudflareCredentials(
     application.tls.cloudflareToken,
     (credentialsPath) =>
       run("certbot", [
@@ -500,7 +516,17 @@ async function configureProxy(
         host,
         "--keep-until-expiring",
       ]),
-  );
+    );
+  } catch (error) {
+    certificateLog("certificate.acme_failed", {
+      ...logFields,
+      errorType: "certbot",
+      message:
+        error instanceof Error ? error.message.slice(0, 500) : "certbot failed",
+    });
+    throw error;
+  }
+  certificateLog("certificate.acme_challenge_completed", logFields);
   output += await installNginxConfiguration(
     host,
     command.payload.routes ?? [
@@ -512,10 +538,24 @@ async function configureProxy(
     ],
     command.id,
   );
+  const certificateExpiresAt = await certificateExpiration(host);
+  certificateLog("certificate.issued", { ...logFields, certificateExpiresAt });
   return {
     output,
-    metadata: { certificateExpiresAt: await certificateExpiration(host) },
+    metadata: { certificateExpiresAt },
   };
+}
+
+/** One JSON line per certificate stage in the agent's PM2 log. No secrets. */
+function certificateLog(event: string, fields: Record<string, unknown>) {
+  console.log(
+    JSON.stringify({
+      time: new Date().toISOString(),
+      level: event.endsWith("_failed") ? "error" : "info",
+      event,
+      ...fields,
+    }),
+  );
 }
 
 type ApplicationConfiguration = NonNullable<AgentCommand["application"]>;
