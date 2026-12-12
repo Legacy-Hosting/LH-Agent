@@ -23,7 +23,7 @@ const hostname =
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const internalStorageSegment =
   /^[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$/;
-const executableAllowlist = new Set(["npm", "pnpm", "yarn", "bun", "node"]);
+const executableAllowlist = new Set(["npm", "pnpm", "yarn", "bun", "node", "dotnet"]);
 const nginxConfigurationDirectory = "/etc/nginx/conf.d";
 const letsEncryptLiveDirectory = "/etc/letsencrypt/live";
 type ExecutionContext = {
