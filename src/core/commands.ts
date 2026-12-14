@@ -231,6 +231,20 @@ export async function finalizePersistentFiles(
   return output;
 }
 
+// The agent's own credentials (LH_AGENT_TOKEN etc.) and its PM2 identity must never reach
+// customer installs, builds or processes: `pm2 start` copies the caller's environment into the app.
+export function commandBaseEnvironment(source: NodeJS.ProcessEnv = process.env) {
+  const environment: NodeJS.ProcessEnv = {};
+  const ownProcessName = source.name;
+  for (const [key, value] of Object.entries(source)) {
+    if (/^LH_/i.test(key)) continue;
+    if (ownProcessName && key === ownProcessName) continue;
+    if (["pm_id", "name", "unique_id", "NODE_APP_INSTANCE", "PM2_JSON_PROCESSING", "PM2_USAGE"].includes(key)) continue;
+    environment[key] = value;
+  }
+  return environment;
+}
+
 async function run(
   command: string,
   args: string[],
@@ -249,7 +263,7 @@ async function run(
     }
     const child = spawn(command, args, {
       cwd: options.cwd,
-      env: { ...process.env, ...options.env },
+      env: { ...commandBaseEnvironment(), ...options.env },
       shell: false,
       windowsHide: true,
     });

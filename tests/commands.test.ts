@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { AgentCommand } from "../src/core/api.js";
 import {
+  commandBaseEnvironment,
   configurePersistentPaths,
   environmentForProcess,
   finalizePersistentFiles,
@@ -134,3 +135,19 @@ test(
     }
   },
 );
+
+test("agent credentials and PM2 identity never reach customer commands", () => {
+  const environment = commandBaseEnvironment({
+    PATH: "/usr/bin",
+    HOME: "/root",
+    PM2_HOME: "/root/.pm2",
+    LH_AGENT_TOKEN: "secret",
+    LH_API_URL: "https://api.example",
+    LH_NODE_ID: "node",
+    name: "lh-agent",
+    "lh-agent": "{}",
+    pm_id: "3",
+    unique_id: "x",
+  });
+  assert.deepEqual(environment, { PATH: "/usr/bin", HOME: "/root", PM2_HOME: "/root/.pm2" });
+});
