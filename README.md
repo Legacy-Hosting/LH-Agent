@@ -8,6 +8,8 @@ The agent reports metrics and executes a narrow set of API-issued commands: depl
 
 Metrics remain on the normal heartbeat interval, while the agent polls the signed command-claim endpoint every two seconds by default. This keeps log snapshots and control actions responsive without collecting expensive system metrics continuously. Configure the intervals with `LH_HEARTBEAT_INTERVAL_MS` and `LH_COMMAND_POLL_INTERVAL_MS`.
 
+Since agent `1.0.39` a hosting node runs up to `LH_AGENT_CONCURRENCY` commands at once (default 3), so one customer's long deploy no longer queues everyone else's work. LH-API still leases at most one command per application (log snapshots excepted) and one certificate command per node at a time. Inside the agent, Nginx configuration changes and reloads, certbot and `pm2 save` run one at a time. Each install, build and check step of a deploy is stopped after `LH_BUILD_TIMEOUT_MS` (default 20 minutes); Git, PM2, Nginx and certbot calls have fixed timeouts as well.
+
 Agent `1.x` streams bounded command-output chunks back to the API approximately once per second. The progress response also communicates cancellation. Active child processes are terminated without invoking a shell, temporary credentials still pass through their normal cleanup blocks, and the final result records the command as cancelled instead of failed.
 
 Every v1 request carries a timestamp, one-time nonce, legacy transition signature, and nonce-bound v2 signature. This permits an API-first rolling upgrade without disconnecting old agents. Disable legacy signature acceptance after all nodes report v1.

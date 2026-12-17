@@ -151,3 +151,28 @@ test("agent credentials and PM2 identity never reach customer commands", () => {
   });
   assert.deepEqual(environment, { PATH: "/usr/bin", HOME: "/root", PM2_HOME: "/root/.pm2" });
 });
+
+test("node-wide sections run one at a time and survive a failing section", async () => {
+  const { nodeExclusive } = await import("../src/core/commands.js");
+  let active = 0;
+  let maximum = 0;
+  const section = (fail: boolean) =>
+    nodeExclusive(async () => {
+      active += 1;
+      maximum = Math.max(maximum, active);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      active -= 1;
+      if (fail) throw new Error("section failed");
+      return "ok";
+    });
+  const results = await Promise.allSettled([
+    section(false),
+    section(true),
+    section(false),
+  ]);
+  assert.equal(maximum, 1);
+  assert.deepEqual(
+    results.map((result) => result.status),
+    ["fulfilled", "rejected", "fulfilled"],
+  );
+});

@@ -23,5 +23,14 @@ export const config = z
       .min(1_000)
       .max(30_000)
       .default(2_000),
+    // Commands run at once; the API still runs one command per application.
+    LH_AGENT_CONCURRENCY: z.coerce.number().int().min(1).max(16).default(3),
+    // Limit for each install, build or check step of a deployment.
+    LH_BUILD_TIMEOUT_MS: z.coerce
+      .number()
+      .int()
+      .min(60_000)
+      .max(4 * 60 * 60_000)
+      .default(20 * 60_000),
   })
   .parse(process.env);

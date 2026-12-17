@@ -29,8 +29,39 @@ const letsEncryptLiveDirectory = "/etc/letsencrypt/live";
 type ExecutionContext = {
   onOutput?: (chunk: string) => void;
   signal?: AbortSignal;
+  /** Limit for one install, build or check step of a deployment. */
+  buildTimeoutMs?: number;
 };
 const executionContext = new AsyncLocalStorage<ExecutionContext>();
+
+export const DEFAULT_BUILD_TIMEOUT_MS = 20 * 60_000;
+/** clone/fetch move the whole repository over the network. */
+const GIT_NETWORK_TIMEOUT_MS = 10 * 60_000;
+const GIT_LOCAL_TIMEOUT_MS = 2 * 60_000;
+const PM2_TIMEOUT_MS = 2 * 60_000;
+const NGINX_TIMEOUT_MS = 60_000;
+const CERTBOT_TIMEOUT_MS = 10 * 60_000;
+
+/** No child process may hang a command slot forever. */
+const DEFAULT_TIMEOUTS_MS: Record<string, number> = {
+  git: GIT_LOCAL_TIMEOUT_MS,
+  pm2: PM2_TIMEOUT_MS,
+  nginx: NGINX_TIMEOUT_MS,
+  certbot: CERTBOT_TIMEOUT_MS,
+};
+
+/**
+ * The agent runs several commands at once. Work on node-wide state (the Nginx
+ * configuration directory and its reload, certbot, which refuses a second
+ * instance, and PM2's saved process list) runs one section at a time.
+ * Sections never nest, so the lock cannot deadlock.
+ */
+let nodeExclusiveTail: Promise<unknown> = Promise.resolve();
+export function nodeExclusive<T>(section: () => Promise<T>): Promise<T> {
+  const result = nodeExclusiveTail.then(section, section);
+  nodeExclusiveTail = result.catch(() => undefined);
+  return result;
+}
 
 export class CommandCancelledError extends Error {
   constructor() {
@@ -275,11 +306,12 @@ async function run(
       child.kill("SIGKILL");
     };
     context?.signal?.addEventListener("abort", cancel, { once: true });
-    const timeout = options.timeoutMs
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUTS_MS[command];
+    const timeout = timeoutMs
       ? setTimeout(() => {
           timedOut = true;
           child.kill("SIGKILL");
-        }, options.timeoutMs)
+        }, timeoutMs)
       : null;
     const append = (chunk: Buffer) => {
       const text = chunk.toString();
@@ -297,7 +329,11 @@ async function run(
         return;
       }
       if (timedOut) {
-        reject(new Error(`${command} timed out\n${output}`));
+        reject(
+          new Error(
+            `${command} timed out after ${Math.round((timeoutMs ?? 0) / 1000)}s\n${output}`,
+          ),
+        );
         return;
       }
       if (code === 0 || options.allowFailure) resolve(output);
@@ -421,7 +457,17 @@ ${locations}
 `;
 }
 
-async function installNginxConfiguration(
+function installNginxConfiguration(
+  host: string,
+  routes: ProxyRoute[],
+  commandId: string,
+) {
+  return nodeExclusive(() =>
+    installNginxConfigurationNow(host, routes, commandId),
+  );
+}
+
+async function installNginxConfigurationNow(
   host: string,
   routes: ProxyRoute[],
   commandId: string,
@@ -435,31 +481,35 @@ async function installNginxConfiguration(
   await writeFile(temporary, nginxConfiguration(host, routes), { mode: 0o644 });
   await rename(temporary, target);
   try {
-    const tested = await run("nginx", ["-t"]);
-    const reloaded = await run("nginx", ["-s", "reload"]);
+    const tested = await run("nginx", ["-t"], { timeoutMs: NGINX_TIMEOUT_MS });
+    const reloaded = await run("nginx", ["-s", "reload"], { timeoutMs: NGINX_TIMEOUT_MS });
     return `${tested}${reloaded}`;
   } catch (error) {
     if (previous) await writeFile(target, previous, { mode: 0o644 });
     else await rm(target, { force: true });
-    await run("nginx", ["-t"], { allowFailure: true });
+    await run("nginx", ["-t"], { allowFailure: true, timeoutMs: NGINX_TIMEOUT_MS });
     throw error;
   } finally {
     await rm(temporary, { force: true });
   }
 }
 
-async function removeNginxConfiguration(host: string) {
+function removeNginxConfiguration(host: string) {
+  return nodeExclusive(() => removeNginxConfigurationNow(host));
+}
+
+async function removeNginxConfigurationNow(host: string) {
   const target = join(nginxConfigurationDirectory, `lh-${host}.conf`);
   if (!(await exists(target))) return "";
   const previous = await readFile(target);
   await rm(target);
   try {
-    const tested = await run("nginx", ["-t"]);
-    const reloaded = await run("nginx", ["-s", "reload"]);
+    const tested = await run("nginx", ["-t"], { timeoutMs: NGINX_TIMEOUT_MS });
+    const reloaded = await run("nginx", ["-s", "reload"], { timeoutMs: NGINX_TIMEOUT_MS });
     return `${tested}${reloaded}`;
   } catch (error) {
     await writeFile(target, previous, { mode: 0o644 });
-    await run("nginx", ["-t"], { allowFailure: true });
+    await run("nginx", ["-t"], { allowFailure: true, timeoutMs: NGINX_TIMEOUT_MS });
     throw error;
   }
 }
@@ -513,7 +563,7 @@ async function configureProxy(
     output = await withCloudflareCredentials(
     application.tls.cloudflareToken,
     (credentialsPath) =>
-      run("certbot", [
+      nodeExclusive(() => run("certbot", [
         "certonly",
         "--non-interactive",
         "--agree-tos",
@@ -529,7 +579,7 @@ async function configureProxy(
         "-d",
         host,
         "--keep-until-expiring",
-      ]),
+      ], { timeoutMs: CERTBOT_TIMEOUT_MS })),
     );
   } catch (error) {
     certificateLog("certificate.acme_failed", {
@@ -733,7 +783,7 @@ async function deploy(command: AgentCommand) {
             repositoryUrl,
             temporaryPath,
           ],
-          { env: gitEnvironment },
+          { env: gitEnvironment, timeoutMs: GIT_NETWORK_TIMEOUT_MS },
         );
         await rename(temporaryPath, storagePath);
       } catch (error) {
@@ -744,27 +794,32 @@ async function deploy(command: AgentCommand) {
       output += await run(
         "git",
         ["remote", "set-url", "origin", repositoryUrl],
-        { cwd: storagePath },
+        { cwd: storagePath, timeoutMs: GIT_LOCAL_TIMEOUT_MS },
       );
       output += await run("git", ["fetch", "--prune", "origin", branch], {
         cwd: storagePath,
         env: gitEnvironment,
+        timeoutMs: GIT_NETWORK_TIMEOUT_MS,
       });
     }
     output += await run(
       "git",
       ["checkout", "-B", branch, commit || `origin/${branch}`],
-      { cwd: storagePath },
+      { cwd: storagePath, timeoutMs: GIT_LOCAL_TIMEOUT_MS },
     );
     output += await run(
       "git",
       ["reset", "--hard", commit || `origin/${branch}`],
-      { cwd: storagePath },
+      { cwd: storagePath, timeoutMs: GIT_LOCAL_TIMEOUT_MS },
     );
-    output += await run("git", ["clean", "-fdx"], { cwd: storagePath });
+    output += await run("git", ["clean", "-fdx"], {
+      cwd: storagePath,
+      timeoutMs: GIT_LOCAL_TIMEOUT_MS,
+    });
   });
   const revision = (await run("git", ["rev-parse", "HEAD"], {
     cwd: storagePath,
+    timeoutMs: GIT_LOCAL_TIMEOUT_MS,
   })).trim();
   if (!/^[a-f0-9]{40}$/i.test(revision))
     throw new Error("Git returned an invalid deployment revision");
@@ -779,17 +834,21 @@ async function deploy(command: AgentCommand) {
     ...application.generatedEnvironment,
   };
   delete buildEnvironment.PORT;
+  const buildTimeoutMs =
+    executionContext.getStore()?.buildTimeoutMs ?? DEFAULT_BUILD_TIMEOUT_MS;
 
   const install = safeRuntimeCommand(application.runtime.install);
   output += await run(install.command, install.args, {
     cwd: storagePath,
     env: buildEnvironment,
+    timeoutMs: buildTimeoutMs,
   });
   if (application.runtime.build) {
     const build = safeRuntimeCommand(application.runtime.build);
     output += await run(build.command, build.args, {
       cwd: storagePath,
       env: buildEnvironment,
+      timeoutMs: buildTimeoutMs,
     });
   }
   for (const check of application.runtime.checks ?? []) {
@@ -797,6 +856,7 @@ async function deploy(command: AgentCommand) {
     output += await run(command.command, command.args, {
       cwd: storagePath,
       env: buildEnvironment,
+      timeoutMs: buildTimeoutMs,
     });
   }
 
@@ -847,8 +907,14 @@ async function deploy(command: AgentCommand) {
       : await removeNginxConfiguration(hostname);
   }
   output += await finalizePersistentFiles(persistentPaths.pendingFiles);
-  output += await run("pm2", ["save"]);
+  output += await savePm2ProcessList();
   return { output, revision };
+}
+
+function savePm2ProcessList() {
+  return nodeExclusive(() =>
+    run("pm2", ["save"], { timeoutMs: PM2_TIMEOUT_MS }),
+  );
 }
 
 async function processControl(command: AgentCommand) {
@@ -917,10 +983,12 @@ async function removeApplication(command: AgentCommand) {
     requireRootLinux();
     const host = safeHostname(configuredHostname);
     output += await removeNginxConfiguration(host);
-    output += await run(
-      "certbot",
-      ["delete", "--non-interactive", "--cert-name", host],
-      { allowFailure: true },
+    output += await nodeExclusive(() =>
+      run(
+        "certbot",
+        ["delete", "--non-interactive", "--cert-name", host],
+        { allowFailure: true, timeoutMs: CERTBOT_TIMEOUT_MS },
+      ),
     );
   }
   if (await exists(storagePath)) {
@@ -933,7 +1001,7 @@ async function removeApplication(command: AgentCommand) {
     await rename(storagePath, trash);
     output += `\nMoved application data to ${trash}`;
   }
-  output += await run("pm2", ["save"]);
+  output += await savePm2ProcessList();
   return output;
 }
 

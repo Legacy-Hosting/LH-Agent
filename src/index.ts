@@ -87,6 +87,7 @@ async function execute(command: AgentCommand) {
   try {
     const result = await executeCommand(command, {
       signal: controller.signal,
+      buildTimeoutMs: config.LH_BUILD_TIMEOUT_MS,
       onOutput(chunk) {
         bufferedOutput = `${bufferedOutput}${chunk}`;
         if (bufferedOutput.length >= 32_768) queueProgress();
@@ -143,12 +144,47 @@ async function heartbeatLoop() {
   }
 }
 
+const runningCommands = new Set<Promise<void>>();
+let slotFreed: (() => void) | null = null;
+
+function startCommand(command: AgentCommand) {
+  const running = execute(command)
+    .catch((error) => {
+      console.error(
+        `${new Date().toISOString()} command ${command.id} result failed`,
+        error instanceof Error ? error.message : error,
+      );
+    })
+    .finally(() => {
+      runningCommands.delete(running);
+      slotFreed?.();
+    });
+  runningCommands.add(running);
+}
+
+async function waitForFreeSlot() {
+  while (!stopping && runningCommands.size >= config.LH_AGENT_CONCURRENCY) {
+    await new Promise<void>((resolve) => {
+      slotFreed = resolve;
+      setTimeout(resolve, 1_000);
+    });
+    slotFreed = null;
+  }
+}
+
+// Claims one command at a time while a slot is free, so the poll rate stays
+// the same as a single worker; up to LH_AGENT_CONCURRENCY commands run at once.
 async function commandLoop() {
   while (!stopping) {
+    await waitForFreeSlot();
+    if (stopping) break;
     try {
       const response = await claimCommand();
       if (response.command) {
-        await execute(response.command);
+        console.log(
+          `${new Date().toISOString()} command ${response.command.id} (${response.command.type}) started, ${runningCommands.size + 1}/${config.LH_AGENT_CONCURRENCY} slots busy`,
+        );
+        startCommand(response.command);
         continue;
       }
     } catch (error) {
@@ -159,6 +195,8 @@ async function commandLoop() {
     }
     await delay(config.LH_COMMAND_POLL_INTERVAL_MS);
   }
+  // Graceful stop: let running commands finish and report their results.
+  await Promise.allSettled([...runningCommands]);
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
@@ -168,7 +206,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 }
 
 console.log(
-  `Legacy Hosting Agent ${AGENT_VERSION} started for node ${config.LH_NODE_ID} in ${config.LH_AGENT_MODE} mode`,
+  `Legacy Hosting Agent ${AGENT_VERSION} started for node ${config.LH_NODE_ID} in ${config.LH_AGENT_MODE} mode (${config.LH_AGENT_CONCURRENCY} command slots)`,
 );
 await Promise.all([
   heartbeatLoop(),
