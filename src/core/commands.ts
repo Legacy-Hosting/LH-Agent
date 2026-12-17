@@ -15,7 +15,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize, parse, relative, resolve, sep } from "node:path";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import type { AgentCommand } from "./api.js";
 
@@ -379,11 +379,50 @@ function agentInstallRoot() {
   return script ? dirname(dirname(resolve(script))) : process.cwd();
 }
 
+/** PM2 may print notices around the JSON; take the line that is the process list. */
+export function parsePm2ProcessList(stdout: string) {
+  for (const line of stdout.split("\n").reverse()) {
+    const text = line.trim();
+    if (!text.startsWith("[")) continue;
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed)) return parsed as Pm2ProcessDescription[];
+    } catch {
+      // A notice such as "[PM2] ..." is not the list.
+    }
+  }
+  throw new Error("PM2 did not return a process list");
+}
+
+// `pm2 jlist` holds every app's environment, secrets included: read it without adding
+// anything to the command output that is stored and shown to the team.
+function readPm2ProcessList() {
+  return new Promise<Pm2ProcessDescription[]>((resolveList, reject) => {
+    execFile(
+      "pm2",
+      ["jlist"],
+      {
+        env: commandBaseEnvironment(),
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: PM2_TIMEOUT_MS,
+        windowsHide: true,
+      },
+      (error, stdout) => {
+        if (error) reject(new Error(`pm2 jlist failed (exit ${String(error.code ?? "?")})`));
+        else {
+          try {
+            resolveList(parsePm2ProcessList(stdout));
+          } catch (parseError) {
+            reject(parseError);
+          }
+        }
+      },
+    );
+  });
+}
+
 async function verifyStartedProcesses(processNames: string[], storagePath: string) {
-  const raw = await run("pm2", ["jlist"], { timeoutMs: PM2_TIMEOUT_MS });
-  const list = JSON.parse(
-    raw.slice(raw.indexOf("["), raw.lastIndexOf("]") + 1),
-  ) as Pm2ProcessDescription[];
+  const list = await readPm2ProcessList();
   const problems = processNames.flatMap((name) =>
     startedProcessProblems(name, storagePath, list, {
       root: agentInstallRoot(),

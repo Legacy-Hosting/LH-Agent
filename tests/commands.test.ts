@@ -10,6 +10,7 @@ import {
   environmentForProcess,
   finalizePersistentFiles,
   nginxConfiguration,
+  parsePm2ProcessList,
   pm2Home,
   pm2StartArguments,
   safeStoragePath,
@@ -286,4 +287,12 @@ test("deploy verification rejects an app process that is really the agent", () =
   assert.deepEqual(startedProcessProblems(name, storagePath, [], agent), [
     `${name} is not in the PM2 process list`,
   ]);
+});
+
+test("the PM2 process list is found among PM2 notices", () => {
+  const list = parsePm2ProcessList(
+    '[PM2] Spawning PM2 daemon\n[PM2][WARN] Current process list is not synchronized\n[{"name":"app","pm2_env":{"pm_cwd":"/home/a.b/c.d"}}]\n',
+  );
+  assert.equal(list[0]?.name, "app");
+  assert.throws(() => parsePm2ProcessList("[PM2] only notices\n"));
 });
