@@ -48,8 +48,17 @@ async function heartbeat() {
     applicationTraffic,
     firewallBans,
   });
-  if (response.firewallPolicy)
-    await reconcileGlobalFirewall(response.firewallPolicy);
+  if (response.firewallPolicy) {
+    // The heartbeat has landed; a firewall problem must not be reported as a failed heartbeat.
+    try {
+      await reconcileGlobalFirewall(response.firewallPolicy);
+    } catch (error) {
+      console.error(
+        `${new Date().toISOString()} firewall reconcile failed`,
+        error instanceof Error ? error.message : error,
+      );
+    }
+  }
 }
 
 async function execute(command: AgentCommand) {

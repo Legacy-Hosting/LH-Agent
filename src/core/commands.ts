@@ -14,9 +14,9 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join, normalize, parse, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, normalize, parse, relative, resolve, sep } from "node:path";
 import { spawn } from "node:child_process";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import type { AgentCommand } from "./api.js";
 
 const hostname =
@@ -262,18 +262,141 @@ export async function finalizePersistentFiles(
   return output;
 }
 
+/**
+ * Variables PM2 puts into the environment of every process it runs (see PM2's
+ * Common.safeExtend). The agent itself runs under PM2, so its environment has them.
+ */
+const pm2ProcessVariables = new Set([
+  "name", "version", "exec_mode", "env", "args", "pm_cwd", "exec_interpreter",
+  "pm_exec_path", "node_args", "pm_out_log_path", "pm_err_log_path", "pm_pid_path",
+  "pm_id", "pm_uptime", "status", "created_at", "windowsHide", "username",
+  "merge_logs", "kill_retry_time", "prev_restart_delay", "instance_var",
+  "unstable_restarts", "unstable_restart", "restart_time", "pmx_module", "command",
+  "watch", "filter_env", "versioning", "vizion", "vizion_running", "vizion_runing",
+  "MODULE_DEBUG", "pmx", "instances", "automation", "autostart", "autorestart",
+  "stop_exit_codes", "treekill", "exit_code", "unique_id", "km_link",
+  "NODE_APP_INSTANCE", "PM2_USAGE", "PM2_JSON_PROCESSING", "PM2_PROGRAMMATIC",
+  "max_memory_restart", "kill_timeout", "restart_delay", "time", "out_file",
+  "error_file", "pid_file", "cwd", "script", "interpreter", "namespace",
+]);
+
 // The agent's own credentials (LH_AGENT_TOKEN etc.) and its PM2 identity must never reach
-// customer installs, builds or processes: `pm2 start` copies the caller's environment into the app.
+// customer installs, builds or processes: `pm2 start` copies the caller's environment into
+// the app. PM2 only filters its own variables when pm_id is present, so without this the
+// app inherits the agent's pm_exec_path, pm_cwd and log files and PM2 starts the agent.
 export function commandBaseEnvironment(source: NodeJS.ProcessEnv = process.env) {
   const environment: NodeJS.ProcessEnv = {};
   const ownProcessName = source.name;
   for (const [key, value] of Object.entries(source)) {
     if (/^LH_/i.test(key)) continue;
+    if (/^(pm_|axm_|pmx_)/i.test(key)) continue;
+    if (/^PM2_/.test(key) && key !== "PM2_HOME") continue;
     if (ownProcessName && key === ownProcessName) continue;
-    if (["pm_id", "name", "unique_id", "NODE_APP_INSTANCE", "PM2_JSON_PROCESSING", "PM2_USAGE"].includes(key)) continue;
+    if (pm2ProcessVariables.has(key)) continue;
     environment[key] = value;
   }
   return environment;
+}
+
+export function pm2Home(source: NodeJS.ProcessEnv = process.env) {
+  return source.PM2_HOME || join(source.HOME || homedir(), ".pm2");
+}
+
+/** Arguments for `pm2 start`, with script, cwd, name, logs and pid file set for the app. */
+export function pm2StartArguments(
+  processName: string,
+  start: { command: string; args: string[] },
+  workingDirectory: string,
+  options: { instances: number; restartDelayMs: number; home: string },
+) {
+  return [
+    "start",
+    start.command,
+    "--name",
+    processName,
+    "--cwd",
+    workingDirectory,
+    "--output",
+    join(options.home, "logs", `${processName}-out.log`),
+    "--error",
+    join(options.home, "logs", `${processName}-error.log`),
+    "--pid",
+    join(options.home, "pids", `${processName}.pid`),
+    "--instances",
+    String(options.instances),
+    "--restart-delay",
+    String(options.restartDelayMs),
+    "--",
+    ...start.args,
+  ];
+}
+
+type Pm2ProcessDescription = {
+  name?: string;
+  pm2_env?: {
+    pm_exec_path?: string;
+    pm_cwd?: string;
+    pm_out_log_path?: string;
+    pm_err_log_path?: string;
+  };
+};
+
+function isInside(root: string, candidate: string) {
+  const path = relative(resolve(root), resolve(candidate));
+  return path === "" || (!path.startsWith("..") && !isAbsolute(path));
+}
+
+/**
+ * After `pm2 start`, the app must run from its own directory and must not be a copy of the
+ * agent (its script, its directory or its log files). Returns the problems found.
+ */
+export function startedProcessProblems(
+  processName: string,
+  storagePath: string,
+  list: Pm2ProcessDescription[],
+  agent: { root: string; outLog?: string; errorLog?: string },
+) {
+  const matches = list.filter((item) => item.name === processName);
+  if (!matches.length) return [`${processName} is not in the PM2 process list`];
+  const problems: string[] = [];
+  for (const item of matches) {
+    const environment = item.pm2_env ?? {};
+    const script = environment.pm_exec_path ?? "";
+    const cwd = environment.pm_cwd ?? "";
+    if (!cwd || !isInside(storagePath, cwd))
+      problems.push(`${processName} runs in ${cwd || "an unknown directory"}, outside ${storagePath}`);
+    if (!script || isInside(agent.root, script))
+      problems.push(`${processName} runs the agent's script ${script || "(unknown)"}`);
+    for (const log of [environment.pm_out_log_path, environment.pm_err_log_path])
+      if (log && (log === agent.outLog || log === agent.errorLog))
+        problems.push(`${processName} writes to the agent's log ${log}`);
+  }
+  return problems;
+}
+
+function agentInstallRoot() {
+  const script = process.argv[1];
+  return script ? dirname(dirname(resolve(script))) : process.cwd();
+}
+
+async function verifyStartedProcesses(processNames: string[], storagePath: string) {
+  const raw = await run("pm2", ["jlist"], { timeoutMs: PM2_TIMEOUT_MS });
+  const list = JSON.parse(
+    raw.slice(raw.indexOf("["), raw.lastIndexOf("]") + 1),
+  ) as Pm2ProcessDescription[];
+  const problems = processNames.flatMap((name) =>
+    startedProcessProblems(name, storagePath, list, {
+      root: agentInstallRoot(),
+      outLog: process.env.pm_out_log_path,
+      errorLog: process.env.pm_err_log_path,
+    }),
+  );
+  if (problems.length) {
+    for (const name of processNames)
+      await run("pm2", ["delete", name], { allowFailure: true });
+    throw new Error(`Started processes failed verification:\n${problems.join("\n")}`);
+  }
+  return `\nVerified ${processNames.length} process(es) run from ${storagePath}.\n`;
 }
 
 async function run(
@@ -838,6 +961,7 @@ async function deploy(command: AgentCommand) {
     executionContext.getStore()?.buildTimeoutMs ?? DEFAULT_BUILD_TIMEOUT_MS;
 
   const install = safeRuntimeCommand(application.runtime.install);
+  output += `\n== install: ${install.command} ${install.args.join(" ")}\n`;
   output += await run(install.command, install.args, {
     cwd: storagePath,
     env: buildEnvironment,
@@ -845,6 +969,7 @@ async function deploy(command: AgentCommand) {
   });
   if (application.runtime.build) {
     const build = safeRuntimeCommand(application.runtime.build);
+    output += `\n== build: ${build.command} ${build.args.join(" ")}\n`;
     output += await run(build.command, build.args, {
       cwd: storagePath,
       env: buildEnvironment,
@@ -861,6 +986,7 @@ async function deploy(command: AgentCommand) {
   }
 
   const processes = configuredProcesses(application);
+  const startedProcessNames: string[] = [];
   for (const processName of application.cleanupProcessNames ?? []) {
     output += await run("pm2", ["delete", safeProcessName(processName)], {
       allowFailure: true,
@@ -880,25 +1006,19 @@ async function deploy(command: AgentCommand) {
       storagePath,
       process.workingDirectory,
     );
+    output += `\n== start ${processName}\n`;
     output += await run(
       "pm2",
-      [
-        "start",
-        start.command,
-        "--name",
-        processName,
-        "--cwd",
-        workingDirectory,
-        "--instances",
-        String(process.instances),
-        "--restart-delay",
-        String(process.restartDelayMs),
-        "--",
-        ...start.args,
-      ],
+      pm2StartArguments(processName, start, workingDirectory, {
+        instances: process.instances,
+        restartDelayMs: process.restartDelayMs,
+        home: pm2Home(),
+      }),
       { env: environmentForProcess(application, process) },
     );
+    startedProcessNames.push(processName);
   }
+  output += await verifyStartedProcesses(startedProcessNames, storagePath);
   for (const proxy of application.proxies ?? []) {
     requireRootLinux();
     const hostname = safeHostname(proxy.hostname);

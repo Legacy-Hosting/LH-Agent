@@ -75,28 +75,68 @@ export async function reconcileGlobalFirewall(policy: FirewallPolicy) {
     env: commandEnvironment,
     maxBuffer: 5 * 1024 * 1024,
   });
+  if (firewallInactive(stdout)) {
+    if (!inactiveWarningShown)
+      console.warn(
+        `${new Date().toISOString()} ufw is inactive; global bans are not applied on this node`,
+      );
+    inactiveWarningShown = true;
+    return;
+  }
+  inactiveWarningShown = false;
   const plan = firewallReconciliationPlan(stdout, policy.activeIps);
+  const failures: string[] = [];
   for (const number of plan.deleteRules) {
-    await exec("ufw", ["--force", "delete", String(number)], {
-      env: commandEnvironment,
-      maxBuffer: 1024 * 1024,
-    });
+    try {
+      await exec("ufw", ["--force", "delete", String(number)], {
+        env: commandEnvironment,
+        maxBuffer: 1024 * 1024,
+      });
+    } catch (error) {
+      failures.push(`delete rule ${number}: ${errorText(error)}`);
+    }
   }
+  let ruleCount = countFirewallRules(stdout) - plan.deleteRules.length;
   for (const ipAddress of plan.addIps) {
-    await exec(
-      "ufw",
-      [
-        "insert",
-        "1",
-        "deny",
-        "from",
-        ipAddress,
-        "to",
-        "any",
-        "comment",
-        globalFirewallComment,
-      ],
-      { env: commandEnvironment, maxBuffer: 1024 * 1024 },
-    );
+    const options = { env: commandEnvironment, maxBuffer: 1024 * 1024 };
+    const deny = firewallDenyArguments(ipAddress, ruleCount);
+    try {
+      try {
+        await exec("ufw", deny, options);
+      } catch (error) {
+        // An IPv6 address cannot be prepended while there are only IPv4 rules.
+        if (deny[0] !== "prepend" || !/Invalid position/i.test(errorText(error)))
+          throw error;
+        await exec("ufw", deny.slice(1), options);
+      }
+      ruleCount += 1;
+    } catch (error) {
+      failures.push(`deny ${ipAddress}: ${errorText(error)}`);
+    }
   }
+  if (failures.length)
+    throw new Error(`Global firewall reconciliation incomplete:\n${failures.join("\n")}`);
+}
+
+let inactiveWarningShown = false;
+
+function errorText(error: unknown) {
+  return error instanceof Error ? error.message.trim() : String(error);
+}
+
+export function firewallInactive(status: string) {
+  return /^Status:\s*inactive/im.test(status);
+}
+
+export function countFirewallRules(status: string) {
+  return status.split("\n").filter((line) => /^\[\s*\d+\]/.test(line)).length;
+}
+
+/**
+ * `ufw insert 1` fails with "Invalid position '1'" when there are no rules yet, so an
+ * empty rule list gets a plain deny and otherwise the rule is prepended (ufw >= 0.36).
+ */
+export function firewallDenyArguments(ipAddress: string, existingRules: number) {
+  const rule = ["deny", "from", ipAddress, "to", "any", "comment", globalFirewallComment];
+  return existingRules > 0 ? ["prepend", ...rule] : rule;
 }

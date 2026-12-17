@@ -10,7 +10,10 @@ import {
   environmentForProcess,
   finalizePersistentFiles,
   nginxConfiguration,
+  pm2Home,
+  pm2StartArguments,
   safeStoragePath,
+  startedProcessProblems,
 } from "../src/core/commands.js";
 
 type Application = NonNullable<AgentCommand["application"]>;
@@ -175,4 +178,112 @@ test("node-wide sections run one at a time and survive a failing section", async
     results.map((result) => result.status),
     ["fulfilled", "rejected", "fulfilled"],
   );
+});
+
+// The environment the agent has when PM2 runs it (pm2 describe lh-agent).
+const agentUnderPm2 = {
+  PATH: "/usr/bin",
+  HOME: "/root",
+  PM2_HOME: "/root/.pm2",
+  PWD: "/opt/legacy-hosting-agent/releases/1.0.39",
+  LH_AGENT_TOKEN: "secret",
+  name: "lh-agent",
+  version: "1.0.39",
+  pm_id: "866",
+  unique_id: "x",
+  pm_exec_path: "/opt/legacy-hosting-agent/releases/1.0.39/dist/index.js",
+  pm_cwd: "/opt/legacy-hosting-agent/releases/1.0.39",
+  pm_out_log_path: "/root/.pm2/logs/lh-agent-out-866.log",
+  pm_err_log_path: "/root/.pm2/logs/lh-agent-error-866.log",
+  pm_pid_path: "/root/.pm2/pids/lh-agent-866.pid",
+  pm_uptime: "1",
+  exec_interpreter: "node",
+  exec_mode: "fork_mode",
+  node_args: "",
+  max_memory_restart: "201326592",
+  watch: "false",
+  autorestart: "true",
+  NODE_APP_INSTANCE: "0",
+  PM2_USAGE: "CLI",
+  PM2_JSON_PROCESSING: "true",
+  axm_options: "{}",
+  axm_monitor: "{}",
+  instances: "1",
+  NODE_ENV: "production",
+};
+
+// PM2 7 (lib/Common.js resolveAppAttributes): only when pm_id is set does `pm2 start` drop
+// its own variables from the caller's environment; otherwise it takes them as they are and
+// pm_exec_path, pm_cwd and the log paths win over the app's own.
+function pm2InheritedApp(callerEnvironment: NodeJS.ProcessEnv) {
+  if (callerEnvironment.pm_id) return {};
+  return callerEnvironment;
+}
+
+test("an app started while the agent runs under PM2 gets its own script, cwd and logs", () => {
+  const environment = commandBaseEnvironment(agentUnderPm2);
+  for (const key of Object.keys(environment)) {
+    assert.doesNotMatch(key, /^(pm_|axm_|LH_)/);
+    assert.ok(!["name", "version", "NODE_APP_INSTANCE", "PM2_USAGE", "PM2_JSON_PROCESSING", "max_memory_restart", "exec_interpreter", "watch", "instances"].includes(key), key);
+  }
+  assert.equal(environment.PM2_HOME, "/root/.pm2");
+  assert.equal(environment.NODE_ENV, "production");
+
+  const inherited = pm2InheritedApp(environment);
+  assert.equal(inherited.pm_exec_path, undefined);
+  assert.equal(inherited.pm_cwd, undefined);
+  assert.equal(inherited.pm_out_log_path, undefined);
+  assert.equal(inherited.pm_err_log_path, undefined);
+
+  const home = pm2Home(environment);
+  const args = pm2StartArguments(
+    "angel-52365c02-angel-portfolio",
+    { command: "npm", args: ["run", "start"] },
+    "/home/legacyhosting.xyz/angel.legacyhosting.xyz",
+    { instances: 1, restartDelayMs: 1000, home },
+  );
+  const option = (flag: string) => args[args.indexOf(flag) + 1];
+  assert.equal(args[1], "npm");
+  assert.equal(option("--name"), "angel-52365c02-angel-portfolio");
+  assert.equal(option("--cwd"), "/home/legacyhosting.xyz/angel.legacyhosting.xyz");
+  for (const flag of ["--output", "--error", "--pid"]) {
+    assert.match(option(flag)!, /angel-52365c02-angel-portfolio/);
+    assert.ok(![agentUnderPm2.pm_out_log_path, agentUnderPm2.pm_err_log_path, agentUnderPm2.pm_pid_path].includes(option(flag)!));
+  }
+  assert.deepEqual(args.slice(args.indexOf("--") + 1), ["run", "start"]);
+});
+
+test("deploy verification rejects an app process that is really the agent", () => {
+  const storagePath = "/home/legacyhosting.xyz/angel.legacyhosting.xyz";
+  const agent = {
+    root: "/opt/legacy-hosting-agent/releases/1.0.39",
+    outLog: agentUnderPm2.pm_out_log_path,
+    errorLog: agentUnderPm2.pm_err_log_path,
+  };
+  const name = "angel-52365c02-angel-portfolio";
+  assert.deepEqual(
+    startedProcessProblems(name, storagePath, [{
+      name,
+      pm2_env: {
+        pm_exec_path: "/usr/bin/npm",
+        pm_cwd: storagePath,
+        pm_out_log_path: `/root/.pm2/logs/${name}-out.log`,
+        pm_err_log_path: `/root/.pm2/logs/${name}-error.log`,
+      },
+    }], agent),
+    [],
+  );
+  const problems = startedProcessProblems(name, storagePath, [{
+    name,
+    pm2_env: {
+      pm_exec_path: "/opt/legacy-hosting-agent/releases/1.0.39/dist/index.js",
+      pm_cwd: "/opt/legacy-hosting-agent/releases/1.0.39",
+      pm_out_log_path: "/root/.pm2/logs/lh-agent-out-866.log",
+      pm_err_log_path: "/root/.pm2/logs/lh-agent-error-866.log",
+    },
+  }], agent);
+  assert.equal(problems.length, 4);
+  assert.deepEqual(startedProcessProblems(name, storagePath, [], agent), [
+    `${name} is not in the PM2 process list`,
+  ]);
 });
